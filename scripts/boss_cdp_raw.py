@@ -106,6 +106,22 @@ def get_default_chrome_path():
         found = shutil.which(name)
         if found:
             return found
+    for name in ("google-chrome", "chromium-browser", "chromium", "google-chrome-stable"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for name in ("google-chrome", "chromium-browser", "chromium", "google-chrome-stable"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for name in ("google-chrome", "chromium-browser", "chromium", "google-chrome-stable"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for name in ("google-chrome", "chromium-browser", "chromium", "google-chrome-stable"):
+        found = shutil.which(name)
+        if found:
+            return found
     candidates = [
         "/usr/bin/google-chrome",
         "/usr/bin/chromium-browser",

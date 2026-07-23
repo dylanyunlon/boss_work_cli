@@ -1428,6 +1428,96 @@ START_GREETING_JS = r"""
 """
 
 
+# ── 收藏 API（直接 XHR 调用，不依赖页面 DOM） ────────────────
+# POST /wapi/zprelation/geekTag/job/interest
+# query: securityId, jobId, expectId, tag=4, lid, _=timestamp
+# body: flag=1 (收藏) / flag=0 (取消收藏)
+# 需要在已登录的 zhipin.com 页面上下文中执行（cookie 自动携带）
+
+COLLECT_JOB_JS_TEMPLATE = r"""
+(function(){
+  var url = '/wapi/zprelation/geekTag/job/interest'
+    + '?securityId=__SECURITY_ID__'
+    + '&jobId=__JOB_ID__'
+    + '&expectId='
+    + '&tag=4'
+    + '&lid=__LID__'
+    + '&_=' + Date.now();
+  var debug = {};
+  try {
+    function getCookie(name) {
+      var m = document.cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]*)'));
+      return m ? decodeURIComponent(m[1]) : '';
+    }
+    var zpToken = getCookie('bst') || '';
+    // token 可能来自多个位置
+    var token = '';
+    // 1) cookie
+    token = getCookie('token');
+    debug.token_cookie = token ? 'Y' : 'N';
+    // 2) localStorage
+    if (!token) { try { token = localStorage.getItem('token') || ''; } catch(e){} }
+    debug.token_ls = token ? 'Y' : 'N';
+    // 3) meta 标签
+    if (!token) { try { var m = document.querySelector('meta[name="token"]'); if(m) token = m.getAttribute('content')||''; } catch(e){} }
+    debug.token_meta = token ? 'Y' : 'N';
+    // 4) 全局 __STORE__
+    if (!token) { try { if(window.__STORE__) token = window.__STORE__.token||''; } catch(e){} }
+    // 5) 全局 __INITIAL_STATE__
+    if (!token) { try { if(window.__INITIAL_STATE__) token = window.__INITIAL_STATE__.token||''; } catch(e){} }
+    // 6) 全局变量扫描
+    if (!token) {
+      try {
+        var names = ['__token__','_token','zpToken','csrfToken'];
+        for(var i=0;i<names.length;i++){if(window[names[i]]){token=window[names[i]];break;}}
+      } catch(e){}
+    }
+    debug.token_final = token ? 'Y('+token.length+'):'+token.slice(0,8)+'...' : 'N';
+    debug.zpToken = zpToken ? 'Y('+zpToken.length+')' : 'N';
+    debug.pageUrl = (location.href||'').slice(0,150);
+    debug.cookieKeys = document.cookie.replace(/=([^;]*)/g,'').slice(0,200);
+    debug.url = url.slice(0,200);
+
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', url, false);
+    xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    if (zpToken) xhr.setRequestHeader('zp_token', zpToken);
+    if (token) xhr.setRequestHeader('token', token);
+    xhr.send('flag=__FLAG__');
+    var data = {};
+    try { data = JSON.parse(xhr.responseText); } catch(e) {}
+    debug.respHeaders = (xhr.getAllResponseHeaders()||'').slice(0,200);
+    return JSON.stringify({
+      success: xhr.status === 200 && data.code === 0,
+      status: xhr.status,
+      code: data.code,
+      message: data.message || '',
+      zpData: data.zpData,
+      debug: debug
+    });
+  } catch(e) {
+    debug.error = String(e && e.message || e);
+    return JSON.stringify({success: false, reason: 'exception', debug: debug});
+  }
+})()
+"""
+
+
+def build_collect_js(job, flag=1):
+    """构建收藏/取消收藏的 JS 代码。flag=1 收藏, flag=0 取消。"""
+    security_id = job.get("security_id") or job.get("securityId") or ""
+    job_id = job.get("encrypt_job_id") or job.get("encryptJobId") or ""
+    lid = job.get("lid") or ""
+    return (
+        COLLECT_JOB_JS_TEMPLATE
+        .replace("__SECURITY_ID__", security_id)
+        .replace("__JOB_ID__", job_id)
+        .replace("__LID__", lid)
+        .replace("__FLAG__", str(flag))
+    )
+
+
 class LiveCache:
     """Small SQLite cache for visited TUI pages/details. Expiry controls freshness."""
 
@@ -2185,6 +2275,77 @@ class LiveBossClient:
         finally:
             self.cdp.send("Target.closeTarget", {"targetId": target_id}, timeout=5)
 
+    COLLECT_WAIT_SECONDS = 1.0  # 收藏只需 cookie 就位，不需要完整渲染
+    COLLECT_RETRY_WAIT = 1.0    # 首次失败后重试等待
+
+    def _collect_api_call(self, job, flag):
+        """在详情页上下文执行收藏/取消收藏 API 调用，带快速重试。"""
+        action = "COLLECT" if flag == 1 else "UNCOLLECT"
+        security_id = job.get("security_id") or job.get("securityId") or ""
+        encrypt_job_id = job.get("encrypt_job_id") or job.get("encryptJobId") or ""
+        if not security_id or not encrypt_job_id:
+            msg = f"missing fields: securityId={'Y' if security_id else 'N'}, encrypt_job_id={'Y' if encrypt_job_id else 'N'}"
+            self._log_collect(action, job, {"success": False, "reason": msg}, flag=flag)
+            return {"success": False, "reason": msg}
+        detail_url = boss.build_detail_url(job)
+        if not detail_url:
+            self._log_collect(action, job, {"success": False, "reason": "no detail_url"}, flag=flag)
+            return {"success": False, "reason": "no detail_url"}
+        target_id = self._create_target("about:blank", background=True)
+        sid = self._attach_target(target_id)
+        try:
+            self.cdp.send("Page.navigate", {"url": detail_url}, sid)
+            js = build_collect_js(job, flag=flag)
+            # 先等短时间试一次，失败就再等一下重试
+            for attempt, wait in enumerate([self.COLLECT_WAIT_SECONDS, self.COLLECT_RETRY_WAIT], 1):
+                time.sleep(wait)
+                raw = self.cdp.eval_js(js, sid)
+                try:
+                    result = json.loads(raw) if isinstance(raw, str) else {"success": False, "reason": "empty response", "raw": repr(raw)}
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    result = {"success": False, "reason": "invalid response", "raw": repr(raw)[:500]}
+                if result.get("success") or result.get("code") == 0:
+                    result["attempt"] = attempt
+                    self._log_collect(action, job, result, flag=flag)
+                    return result
+            # 两次都失败，记录最后一次的结果
+            result["attempt"] = 2
+            self._log_collect(action, job, result, flag=flag)
+            return result
+        finally:
+            self.cdp.send("Target.closeTarget", {"targetId": target_id}, timeout=5)
+
+    def collect_job(self, job):
+        """通过 wapi 直接收藏职位（平台级，手机 App 可见）。"""
+        return self._collect_api_call(job, flag=1)
+
+    def uncollect_job(self, job):
+        """通过 wapi 取消收藏职位。"""
+        return self._collect_api_call(job, flag=0)
+
+    def _log_collect(self, action, job, result, flag=1):
+        """把收藏操作的完整请求参数和响应写入日志文件。"""
+        import datetime
+        log_dir = os.path.join(os.path.expanduser("~"), "Desktop")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, "collect_debug.log")
+        entry = {
+            "time": datetime.datetime.now().isoformat(),
+            "action": action,
+            "flag": flag,
+            "job_title": job.get("title", ""),
+            "job_id": job.get("job_id", ""),
+            "encrypt_job_id": job.get("encrypt_job_id") or job.get("encryptJobId") or "",
+            "security_id": (job.get("security_id") or job.get("securityId") or "")[:30] + "...",
+            "lid": job.get("lid") or "",
+            "result": result,
+        }
+        try:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
 
 if work is not None:
 
@@ -2379,7 +2540,7 @@ if work is not None:
             self.suppress_table_highlight_until = 0
             self.is_loading = False
             self.status = "准备实时加载..."
-            self.filter_seen = False  # 是否过滤已见公司
+            self.filter_seen = True  # 默认开启：已收藏公司不再显示
 
         def compose(self) -> ComposeResult:
             yield Header(show_clock=True)
@@ -2420,7 +2581,7 @@ if work is not None:
                 shortcuts = "Tab 切焦点 · Esc 职位 · 选中自动打开 · 输入框 Enter 发送 · r 刷新 · q 退出"
             else:
                 filter_label = "[过滤:开]" if self.filter_seen else "[过滤:关]"
-                shortcuts = f"Tab 切焦点 · Enter 详情 · g 打招呼 · o 打开网页 · n/p 翻页 · m 消息 · r 刷新 · f ★收藏(自动过滤) · F 切换过滤{filter_label} · q 退出"
+                shortcuts = f"Tab 切焦点 · Enter 详情 · g 打招呼 · o 打开网页 · n/p 翻页 · m 消息 · r 刷新 · f ★收藏(平台级) · F 过滤开关{filter_label} · q 退出"
             self.query_one("#title_line", Label).update(
                 f"BOSS Live · {self.client.keyword} @ {self.client.city_name} · {mode_label} · LIVE"
             )
@@ -2595,7 +2756,7 @@ if work is not None:
             self.query_one("#preview_scroll", VerticalScroll).scroll_page_up()
 
         def action_toggle_favorite(self):
-            """f 键：收藏 / 取消收藏当前职位"""
+            """f 键：收藏 / 取消收藏当前职位（平台级，手机 App 可见）"""
             if self.mode != "jobs":
                 return
             job = self.current_job()
@@ -2607,18 +2768,89 @@ if work is not None:
                 self.set_status("缓存未初始化，无法收藏", False)
                 return
             job_id = job.get("job_id", "")
-            if cache.is_favorite(job_id):
-                cache.remove_favorite(job_id)
-                # 取消收藏同时从已见名单移除，下次可以重新出现
-                cache.unmark_company_seen(job.get("encrypt_brand_id", ""))
-                self.set_status(f"已取消收藏: {job.get('title', '')} · {job.get('boss_name', '')}", False)
+            is_fav = cache.is_favorite(job_id)
+            if is_fav:
+                self.set_status(f"正在取消收藏: {job.get('title', '')}...", True)
+                self._do_uncollect(dict(job))
             else:
+                self.set_status(f"正在平台收藏: {job.get('title', '')}...", True)
+                self._do_collect(dict(job))
+
+        @work(thread=True)
+        def _do_collect(self, job):
+            """后台执行平台级收藏"""
+            job_id = job.get("job_id", "")
+            title = job.get("title", "")
+            boss_name = job.get("boss_name", "")
+            cache = getattr(self.client, "_live_cache", None)
+            try:
+                result = self.client.collect_job(job)
+            except Exception as exc:
+                if cache:
+                    cache.add_favorite(job)
+                    cache.mark_company_seen(job)
+                self.call_from_thread(
+                    self.set_status,
+                    f"★ 平台收藏失败({exc})，已本地收藏: {title} · {boss_name}",
+                    False,
+                )
+                self.call_from_thread(self.load_page, self.page)
+                return
+            if cache:
                 cache.add_favorite(job)
-                # 收藏时记入已见名单，开启过滤后该公司不再出现
                 cache.mark_company_seen(job)
-                self.set_status(f"★ 已收藏: {job.get('title', '')} · {job.get('boss_name', '')}", False)
-            # 刷新列表显示收藏标记
-            self.load_page(self.page)
+            if result.get("success"):
+                self.call_from_thread(
+                    self.set_status,
+                    f"★ 已收藏(平台+本地): {title} · {boss_name}",
+                    False,
+                )
+            else:
+                reason = result.get("reason") or result.get("message") or "未知原因"
+                self.call_from_thread(
+                    self.set_status,
+                    f"★ 平台收藏失败({reason})，已本地收藏: {title} · {boss_name}",
+                    False,
+                )
+            self.call_from_thread(self.load_page, self.page)
+
+        @work(thread=True)
+        def _do_uncollect(self, job):
+            """后台执行平台级取消收藏"""
+            job_id = job.get("job_id", "")
+            title = job.get("title", "")
+            boss_name = job.get("boss_name", "")
+            cache = getattr(self.client, "_live_cache", None)
+            try:
+                result = self.client.uncollect_job(job)
+            except Exception as exc:
+                if cache:
+                    cache.remove_favorite(job_id)
+                    cache.unmark_company_seen(job.get("encrypt_brand_id", ""))
+                self.call_from_thread(
+                    self.set_status,
+                    f"取消收藏失败({exc})，已本地取消: {title} · {boss_name}",
+                    False,
+                )
+                self.call_from_thread(self.load_page, self.page)
+                return
+            if cache:
+                cache.remove_favorite(job_id)
+                cache.unmark_company_seen(job.get("encrypt_brand_id", ""))
+            if result.get("success"):
+                self.call_from_thread(
+                    self.set_status,
+                    f"已取消收藏(平台+本地): {title} · {boss_name}",
+                    False,
+                )
+            else:
+                reason = result.get("reason") or result.get("message") or "未知原因"
+                self.call_from_thread(
+                    self.set_status,
+                    f"取消收藏失败({reason})，已本地取消: {title} · {boss_name}",
+                    False,
+                )
+            self.call_from_thread(self.load_page, self.page)
 
         def action_toggle_filter(self):
             """F 键：切换是否过滤已见公司"""
@@ -2746,6 +2978,10 @@ if work is not None:
             else:
                 display_jobs = jobs
 
+            # 过滤公司名含"某"的（如"某互联网公司"）
+            hidden_jobs = [j for j in display_jobs if "某" in (j.get("boss_name") or "")]
+            display_jobs = [j for j in display_jobs if "某" not in (j.get("boss_name") or "")]
+
             for index, job in enumerate(display_jobs, start=1):
                 key = job.get("job_id") or str(index)
                 is_fav = cache.is_favorite(key) if cache else False
@@ -2760,8 +2996,13 @@ if work is not None:
                     key=key,
                 )
 
-            filtered_count = len(jobs) - len(display_jobs)
-            filter_note = f"，已过滤 {filtered_count} 家已见公司" if self.filter_seen and filtered_count else ""
+            filtered_count = len(jobs) - len(display_jobs) - len(hidden_jobs)
+            filter_parts = []
+            if self.filter_seen and filtered_count > 0:
+                filter_parts.append(f"{filtered_count} 家已见公司")
+            if hidden_jobs:
+                filter_parts.append(f"{len(hidden_jobs)} 家匿名公司")
+            filter_note = f"，已过滤 {'、'.join(filter_parts)}" if filter_parts else ""
             self.set_status(f"第 {page} 页实时加载完成: {len(display_jobs)} 条{filter_note}", False)
             if jobs:
                 if self.auto_detail:
