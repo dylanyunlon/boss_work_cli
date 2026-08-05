@@ -2281,7 +2281,13 @@ class LiveBossClient:
     COLLECT_RETRY_WAIT = 1.0    # 首次失败后重试等待
 
     def _collect_api_call(self, job, flag):
-        """在详情页上下文执行收藏/取消收藏 API 调用，带快速重试。"""
+        """直接在搜索页上下文执行收藏/取消收藏 API 调用（无需新开标签页）。
+
+        收藏 API 只需要 cookie（登录态），不依赖详情页 DOM，所以可以直接在
+        已有的搜索页 target 上执行 XHR，避免了新开标签页 → 导航详情页 → 等待
+        渲染的延迟（从 ~2-3s 降到 <0.3s）。如果搜索页上下文执行失败，则回退到
+        传统的新建标签页方式。
+        """
         action = "COLLECT" if flag == 1 else "UNCOLLECT"
         security_id = job.get("security_id") or job.get("securityId") or ""
         encrypt_job_id = job.get("encrypt_job_id") or job.get("encryptJobId") or ""
@@ -2289,6 +2295,26 @@ class LiveBossClient:
             msg = f"missing fields: securityId={'Y' if security_id else 'N'}, encrypt_job_id={'Y' if encrypt_job_id else 'N'}"
             self._log_collect(action, job, {"success": False, "reason": msg}, flag=flag)
             return {"success": False, "reason": msg}
+
+        js = build_collect_js(job, flag=flag)
+
+        # 快速路径：直接在已有搜索页 target 上执行（同域，cookie 自动携带）
+        if self.session_id:
+            try:
+                raw = self.cdp.eval_js(js, self.session_id)
+                try:
+                    result = json.loads(raw) if isinstance(raw, str) else {"success": False, "reason": "empty response", "raw": repr(raw)}
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    result = {"success": False, "reason": "invalid response", "raw": repr(raw)[:500]}
+                if result.get("success") or result.get("code") == 0:
+                    result["attempt"] = 1
+                    result["fast_path"] = True
+                    self._log_collect(action, job, result, flag=flag)
+                    return result
+            except Exception:
+                pass  # 快速路径失败，回退到新标签页方式
+
+        # 回退路径：新建标签页导航到详情页（兼容旧行为）
         detail_url = boss.build_detail_url(job)
         if not detail_url:
             self._log_collect(action, job, {"success": False, "reason": "no detail_url"}, flag=flag)
@@ -2297,8 +2323,6 @@ class LiveBossClient:
         sid = self._attach_target(target_id)
         try:
             self.cdp.send("Page.navigate", {"url": detail_url}, sid)
-            js = build_collect_js(job, flag=flag)
-            # 先等短时间试一次，失败就再等一下重试
             for attempt, wait in enumerate([self.COLLECT_WAIT_SECONDS, self.COLLECT_RETRY_WAIT], 1):
                 time.sleep(wait)
                 raw = self.cdp.eval_js(js, sid)
@@ -2308,10 +2332,11 @@ class LiveBossClient:
                     result = {"success": False, "reason": "invalid response", "raw": repr(raw)[:500]}
                 if result.get("success") or result.get("code") == 0:
                     result["attempt"] = attempt
+                    result["fast_path"] = False
                     self._log_collect(action, job, result, flag=flag)
                     return result
-            # 两次都失败，记录最后一次的结果
             result["attempt"] = 2
+            result["fast_path"] = False
             self._log_collect(action, job, result, flag=flag)
             return result
         finally:
@@ -2879,8 +2904,22 @@ if work is not None:
             self.call_from_thread(self._rerender_job_table)
 
         def _rerender_job_table(self):
-            """Re-render the job table from accumulated pool without re-fetching."""
+            """Re-render the job table from accumulated pool without re-fetching.
+
+            Preserves the currently selected row so that toggling favorite
+            doesn't jump the cursor back to the top.
+            """
+            saved_job_id = self.selected_job_id
             self.apply_page(self.all_jobs_max_page or self.page, self.jobs)
+            # 恢复选中状态
+            if saved_job_id and saved_job_id in self.jobs_by_id:
+                self.selected_job_id = saved_job_id
+                table = self.query_one("#job_table", DataTable)
+                try:
+                    row_idx = table.get_row_index(saved_job_id)
+                    table.move_cursor(row=row_idx, animate=False)
+                except Exception:
+                    pass  # row 可能因过滤被移除，忽略
 
         def action_toggle_filter(self):
             """F 键：切换是否过滤已见公司"""
