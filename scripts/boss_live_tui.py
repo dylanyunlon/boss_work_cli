@@ -48,6 +48,8 @@ CONVERSATION_OPEN_DEBOUNCE_SECONDS = 0.25
 DETAIL_AUTOLOAD_DELAY_SECONDS = 0.8
 DETAIL_MIN_INTERVAL_SECONDS = 4.0
 DETAIL_RISK_PAUSE_SECONDS = 10 * 60
+AUTOLOAD_MAX_PAGE = 10
+AUTOLOAD_PAGE_INTERVAL_SECONDS = 2.0
 DEFAULT_SQLITE_CACHE_PATH = os.path.join(os.getcwd(), ".cache", "boss_live_cache.sqlite3")
 
 COLOR_BG = "#0b1016"
@@ -2518,6 +2520,11 @@ if work is not None:
             self.mode = "jobs"
             self.jobs = []
             self.jobs_by_id = {}
+            self.all_jobs = []
+            self.all_jobs_seen_ids = set()
+            self.all_jobs_max_page = 0
+            self.autoload_running = False
+            self.autoload_stop = False
             self.selected_job_id = None
             self.detail = None
             self.detail_job_id = None
@@ -2572,8 +2579,21 @@ if work is not None:
             self.configure_job_table()
             self.refresh_header()
             table.focus()
-            self.load_page(1)
+            self.load_first_page_then_autoload()
             self.set_interval(60, self.poll_messages)
+
+        @work(thread=True)
+        def load_first_page_then_autoload(self):
+            """加载第1页，成功后自动启动后续页加载。"""
+            self.call_from_thread(self.set_status, "正在实时加载第 1 页...", True)
+            try:
+                jobs = self.client.fetch_page(1)
+            except Exception as exc:
+                self.call_from_thread(self.apply_page_error, 1, exc)
+                return
+            self.call_from_thread(self.apply_page, 1, jobs)
+            if jobs:
+                self.autoload_all_pages()
 
         def refresh_header(self):
             mode_label = "Jobs" if self.mode == "jobs" else f"Messages({self.unread_count()})"
@@ -2640,7 +2660,7 @@ if work is not None:
             self.chat_request_seq += 1
             self.selected_conversation_id = None
             self.configure_job_table()
-            self.apply_page(self.page, self.jobs)
+            self.apply_page(self.all_jobs_max_page or 1, self.jobs)
 
         def action_back(self):
             if self.greeting_job:
@@ -2664,22 +2684,28 @@ if work is not None:
             if self.mode == "messages":
                 self.load_conversations()
                 return
-            self.load_page(self.page + 1)
+            if self.autoload_running:
+                self.set_status("正在自动加载中，请稍候...")
+                return
+            next_page = self.all_jobs_max_page + 1
+            if next_page > AUTOLOAD_MAX_PAGE:
+                self.set_status(f"已到最大页数 {AUTOLOAD_MAX_PAGE}")
+                return
+            self.load_page(next_page)
 
         def action_prev_page(self):
             if self.mode == "messages":
                 self.set_status("消息模式不分页，按 r 刷新")
                 return
-            if self.page > 1:
-                self.load_page(self.page - 1)
-            else:
-                self.set_status("已经是第一页")
+            self.set_status(f"累加模式：所有已加载页面的岗位已合并显示，共 {len(self.all_jobs)} 条")
 
         def action_refresh(self):
             if self.mode == "messages":
                 self.load_conversations()
             else:
-                self.load_page(self.page)
+                self.autoload_stop = True
+                self._reset_accumulated_jobs()
+                self.load_first_page_then_autoload()
 
         def current_job_link(self):
             if self.mode != "jobs":
@@ -2794,7 +2820,7 @@ if work is not None:
                     f"★ 平台收藏失败({exc})，已本地收藏: {title} · {boss_name}",
                     False,
                 )
-                self.call_from_thread(self.load_page, self.page)
+                self.call_from_thread(self._rerender_job_table)
                 return
             if cache:
                 cache.add_favorite(job)
@@ -2812,7 +2838,7 @@ if work is not None:
                     f"★ 平台收藏失败({reason})，已本地收藏: {title} · {boss_name}",
                     False,
                 )
-            self.call_from_thread(self.load_page, self.page)
+            self.call_from_thread(self._rerender_job_table)
 
         @work(thread=True)
         def _do_uncollect(self, job):
@@ -2832,7 +2858,7 @@ if work is not None:
                     f"取消收藏失败({exc})，已本地取消: {title} · {boss_name}",
                     False,
                 )
-                self.call_from_thread(self.load_page, self.page)
+                self.call_from_thread(self._rerender_job_table)
                 return
             if cache:
                 cache.remove_favorite(job_id)
@@ -2850,7 +2876,11 @@ if work is not None:
                     f"取消收藏失败({reason})，已本地取消: {title} · {boss_name}",
                     False,
                 )
-            self.call_from_thread(self.load_page, self.page)
+            self.call_from_thread(self._rerender_job_table)
+
+        def _rerender_job_table(self):
+            """Re-render the job table from accumulated pool without re-fetching."""
+            self.apply_page(self.all_jobs_max_page or self.page, self.jobs)
 
         def action_toggle_filter(self):
             """F 键：切换是否过滤已见公司"""
@@ -2858,7 +2888,7 @@ if work is not None:
             state = "开启" if self.filter_seen else "关闭"
             self.set_status(f"已{state}已收藏公司过滤（收藏=★，过滤开时已收藏公司不再出现）", False)
             self.refresh_header()
-            self.load_page(self.page)
+            self.apply_page(self.all_jobs_max_page or self.page, self.jobs)
 
         def current_job(self):
             if self.selected_job_id:
@@ -2946,19 +2976,46 @@ if work is not None:
         def apply_page_error(self, page, exc):
             self.set_status(f"第 {page} 页加载失败: {exc}", False)
 
+        def _accumulate_jobs(self, page, jobs):
+            """Merge a page of jobs into the accumulated pool, return count of new additions."""
+            new_count = 0
+            for job in jobs:
+                jid = job.get("job_id")
+                if jid and jid not in self.all_jobs_seen_ids:
+                    self.all_jobs.append(job)
+                    self.all_jobs_seen_ids.add(jid)
+                    new_count += 1
+            if page > self.all_jobs_max_page:
+                self.all_jobs_max_page = page
+            return new_count
+
+        def _reset_accumulated_jobs(self):
+            """Clear the accumulated pool (used on full refresh)."""
+            self.all_jobs = []
+            self.all_jobs_seen_ids = set()
+            self.all_jobs_max_page = 0
+
         def apply_page(self, page, jobs):
             if not jobs and page > 1:
                 self.set_status(f"第 {page} 页没有返回岗位", False)
                 return
             self.page = page
             self.jobs = jobs
-            self.jobs_by_id = {job.get("job_id", ""): job for job in jobs if job.get("job_id")}
-            self.selected_job_id = jobs[0].get("job_id") if jobs else None
-            self.detail = None
-            self.detail_job_id = None
-            self.loading_detail_job_id = None
-            self.detail_request_seq += 1
-            self.pending_greeting_job_id = None
+
+            # --- 累加到全局池 ---
+            new_count = self._accumulate_jobs(page, jobs)
+
+            # jobs_by_id 指向全局池，这样 current_job / select_row_key 能查到所有页的 job
+            self.jobs_by_id = {job.get("job_id", ""): job for job in self.all_jobs if job.get("job_id")}
+
+            # 首页加载时选中第一条；后续自动翻页不改变选中
+            if page == 1:
+                self.selected_job_id = jobs[0].get("job_id") if jobs else None
+                self.detail = None
+                self.detail_job_id = None
+                self.loading_detail_job_id = None
+                self.detail_request_seq += 1
+                self.pending_greeting_job_id = None
 
             table = self.query_one("#job_table", DataTable)
             if self.mode != "jobs":
@@ -2968,15 +3025,18 @@ if work is not None:
 
             cache = getattr(self.client, "_live_cache", None)
 
+            # 渲染时用全局累加池
+            source_jobs = list(self.all_jobs)
+
             # 过滤已收藏公司（filter_seen 开启时，已收藏的公司不再出现在列表）
             if self.filter_seen and cache:
                 seen_ids = cache.seen_brand_ids()
                 display_jobs = [
-                    j for j in jobs
+                    j for j in source_jobs
                     if j.get("encrypt_brand_id", "") not in seen_ids
                 ]
             else:
-                display_jobs = jobs
+                display_jobs = source_jobs
 
             # 过滤公司名含"某"的（如"某互联网公司"）
             hidden_jobs = [j for j in display_jobs if "某" in (j.get("boss_name") or "")]
@@ -2996,23 +3056,68 @@ if work is not None:
                     key=key,
                 )
 
-            filtered_count = len(jobs) - len(display_jobs) - len(hidden_jobs)
+            filtered_count = len(source_jobs) - len(display_jobs) - len(hidden_jobs)
             filter_parts = []
             if self.filter_seen and filtered_count > 0:
                 filter_parts.append(f"{filtered_count} 家已见公司")
             if hidden_jobs:
                 filter_parts.append(f"{len(hidden_jobs)} 家匿名公司")
             filter_note = f"，已过滤 {'、'.join(filter_parts)}" if filter_parts else ""
-            self.set_status(f"第 {page} 页实时加载完成: {len(display_jobs)} 条{filter_note}", False)
-            if jobs:
+            pages_note = f"1-{self.all_jobs_max_page}页" if self.all_jobs_max_page > 1 else f"第{page}页"
+            loading_note = " 加载中..." if self.autoload_running else ""
+            self.set_status(
+                f"[{pages_note}] 累计 {len(self.all_jobs)} 条，显示 {len(display_jobs)} 条{filter_note}{loading_note}",
+                self.autoload_running,
+            )
+            if page == 1 and jobs:
                 if self.auto_detail:
                     self.request_detail(jobs[0])
                 elif self.use_cached_detail_if_available(jobs[0]):
                     self.update_preview()
                 else:
                     self.update_preview()
-            else:
+            elif page == 1:
                 self.update_preview()
+
+        @work(thread=True)
+        def autoload_all_pages(self):
+            """后台自动加载第 2~10 页，累加到全局池。"""
+            self.autoload_running = True
+            self.autoload_stop = False
+            try:
+                for pg in range(2, AUTOLOAD_MAX_PAGE + 1):
+                    if self.autoload_stop:
+                        break
+                    time.sleep(AUTOLOAD_PAGE_INTERVAL_SECONDS)
+                    if self.autoload_stop:
+                        break
+                    self.call_from_thread(self.set_status, f"自动加载第 {pg} 页...", True)
+                    try:
+                        jobs = self.client.fetch_page(pg)
+                    except Exception as exc:
+                        self.call_from_thread(
+                            self.set_status,
+                            f"自动加载第 {pg} 页失败: {short_text(exc, 60)}，已停止",
+                            False,
+                        )
+                        break
+                    if not jobs:
+                        break
+                    for job in jobs:
+                        key = job.get("job_link") or job.get("title", "")
+                        job["job_id"] = hashlib.md5(key.encode()).hexdigest()[:16]
+                        job["_live_page"] = pg
+                    self.call_from_thread(self.apply_page, pg, jobs)
+            finally:
+                self.autoload_running = False
+                self.call_from_thread(self._autoload_finished)
+
+        def _autoload_finished(self):
+            pages_note = f"1-{self.all_jobs_max_page}页" if self.all_jobs_max_page > 1 else "第1页"
+            self.set_status(
+                f"[{pages_note}] 全部加载完成，累计 {len(self.all_jobs)} 条",
+                False,
+            )
 
         @work(thread=True)
         def load_conversations(self):

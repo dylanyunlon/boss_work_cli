@@ -122,6 +122,22 @@ def get_default_chrome_path():
         found = shutil.which(name)
         if found:
             return found
+    for name in ("google-chrome", "chromium-browser", "chromium", "google-chrome-stable"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for name in ("google-chrome", "chromium-browser", "chromium", "google-chrome-stable"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for name in ("google-chrome", "chromium-browser", "chromium", "google-chrome-stable"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for name in ("google-chrome", "chromium-browser", "chromium", "google-chrome-stable"):
+        found = shutil.which(name)
+        if found:
+            return found
     candidates = [
         "/usr/bin/google-chrome",
         "/usr/bin/chromium-browser",
@@ -369,9 +385,10 @@ FETCH_API_JS_TEMPLATE = """
     var xhr = new XMLHttpRequest();
     xhr.open('GET', '__API_URL__', false);
     xhr.send();
-    if (xhr.status !== 200) return JSON.stringify([{error: xhr.status}]);
+    if (xhr.status !== 200) return JSON.stringify({error: xhr.status, jobs: []});
     var data = JSON.parse(xhr.responseText);
-    var jobs = (data.zpData || {}).jobList || [];
+    var zpData = data.zpData || {};
+    var jobs = zpData.jobList || [];
     var results = jobs.map(function(j) {
         return {
             title: j.jobName || '',
@@ -396,7 +413,17 @@ FETCH_API_JS_TEMPLATE = """
             welfare: (j.welfareList || []).join(' | ')
         };
     });
-    return JSON.stringify(results);
+    // 保留分页元数据，便于调试和判断是否还有更多页
+    return JSON.stringify({
+        jobs: results,
+        hasMore: zpData.hasMore !== undefined ? zpData.hasMore : null,
+        finished: zpData.finished !== undefined ? zpData.finished : null,
+        totalCount: zpData.totalCount || null,
+        pageSize: zpData.pageSize || null,
+        currentPage: zpData.currentPage || null,
+        _code: data.code,
+        _zpDataKeys: Object.keys(zpData)
+    });
 })()
 """
 
@@ -920,15 +947,30 @@ def should_use_dom_fallback(jobs, allow_dom_fallback=False):
 
 
 def parse_api_jobs_eval_value(value):
+    """解析 FETCH_API_JS_TEMPLATE 的返回值，兼容新（带元数据）和旧（纯数组）两种格式。
+    
+    返回 (jobs_list, meta_dict) 或仅 jobs_list（当 return_meta=False 时）。
+    本函数签名保持只返回 jobs_list，元数据通过 parse_api_response_full() 获取。
+    """
     if not value:
         return []
     try:
         parsed = json.loads(value) if isinstance(value, str) else value
     except (json.JSONDecodeError, ValueError, TypeError):
         return []
+
+    # 新格式：{"jobs": [...], "hasMore": ..., ...}
+    if isinstance(parsed, dict):
+        if parsed.get("error"):
+            return []
+        job_list = parsed.get("jobs", [])
+        if not isinstance(job_list, list):
+            return []
+        return [item for item in job_list if isinstance(item, dict) and (item.get("title") or item.get("job_link"))]
+
+    # 旧格式（向下兼容）：[{...}, {...}]
     if not isinstance(parsed, list):
         return []
-
     jobs = []
     for item in parsed:
         if not isinstance(item, dict) or item.get("error"):
@@ -936,6 +978,24 @@ def parse_api_jobs_eval_value(value):
         if item.get("title") or item.get("job_link"):
             jobs.append(item)
     return jobs
+
+
+def parse_api_response_full(value):
+    """解析完整响应，返回 (jobs, meta)。meta 包含 hasMore、finished、totalCount 等字段。"""
+    if not value:
+        return [], {}
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else value
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return [], {}
+    if isinstance(parsed, dict) and not parsed.get("error"):
+        job_list = parsed.get("jobs", [])
+        jobs = [item for item in job_list if isinstance(item, dict) and (item.get("title") or item.get("job_link"))]
+        meta = {k: v for k, v in parsed.items() if k != "jobs"}
+        return jobs, meta
+    # 旧格式：无元数据
+    jobs = parse_api_jobs_eval_value(value)
+    return jobs, {}
 
 
 def build_detail_url(job):
